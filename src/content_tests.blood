@@ -19,3 +19,14 @@ test "Content-Range rejects reversed bounds, unknown units and integer overflow"
     assert (try ContentRange.Bytes(2, 1, .None).format()) is .Err(.InvalidRange)
     assert (try ContentRange.Bytes(0, 3, .Some(3)).format()) is .Err(.InvalidRange)
 }
+
+test "convert between wire bounds and slices without wrapping the exclusive end" {
+    let span = Span { start: 3, end: 4 }
+    assert parse_content_range("bytes 3-3/*")?.span()? == .Some(span)
+    assert span.spec()?.resolve(4)? == .Some(span)
+    assert ContentRange.Unsatisfied(0).span()? is .None
+    assert (try ContentRange.Bytes(0, 1, .Some(1)).span()) is .Err(.InvalidRange)
+    assert (try ContentRange.Bytes(1, std.u64.MAX, .None).span()) is .Err(.Overflow)
+    let empty = Span { start: 0, end: 0 }
+    assert (try empty.spec()) is .Err(.InvalidRange)
+}

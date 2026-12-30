@@ -128,3 +128,14 @@ test "a single final byte at the maximum size never overflows" {
     response.body_len = 1
     assert local.check(response)? == .Append(std.u64.MAX)
 }
+
+test "same strong tag implies the full body contains the saved prefix even without a total" {
+    let local = Resume { offset: 4, etag: "\"v2\"" }
+    let response = Response { status: 200, body_len: 3, etag: .Some(" \"v2\"\t") }
+    assert (try local.check(response)) is .Err(.LengthMismatch)
+    response.body_len = 4
+    assert local.check(response)? == .Replace
+    response.body_len = 0
+    response.etag = .Some("\"new\"")
+    assert local.check(response)? == .Replace
+}

@@ -8,6 +8,38 @@ A field can contain up to 16,384 bytes. Set `max_ranges` from 1 to 128. The defa
 
 ## Functions and methods
 
+### ContentRange.span
+
+Get a half-open slice or `.None` for an unsatisfied range. An inclusive last byte of `u64.MAX` fails with `Overflow` because its exclusive end cannot fit.
+
+```text
+pub fn ContentRange.span(range: ContentRange) -> Option<Span> fails { Error }
+```
+
+### EntityTag.format
+
+Quote a strong or weak opaque tag, preserving literal backslashes. The prefix and quotes count toward the field limit. Invalid tag bytes fail validation.
+
+```text
+pub fn EntityTag.format(tag: EntityTag) -> str fails { Error }
+```
+
+### Selection.selected_bytes
+
+Count representation bytes after merging overlaps. A 200 selects the whole file and a 416 selects zero. Multipart boundaries and error bodies are excluded, so do not use this as multipart Content-Length. Both selection methods validate the plan and enforce the 128-part cap.
+
+```text
+pub fn Selection.selected_bytes(selection: Selection) -> u64 fails { Error }
+```
+
+### Span.spec
+
+Turn a nonempty slice into inclusive request bounds. Empty and reversed spans fail with `InvalidRange`.
+
+```text
+pub fn Span.spec(span: Span) -> Spec fails { Error }
+```
+
 ### ContentRange.format
 
 Format a single Content-Range and reject impossible endpoint combinations.
@@ -18,7 +50,7 @@ pub fn ContentRange.format(range: ContentRange) -> str fails { Error }
 
 ### Resume.check
 
-Check a response to the open-ended range request. Accept partial data only with a matching strong validator and exact, known byte boundaries. A 416 can confirm completion only when the total equals the local length.
+Check a response to the open-ended range request. Accept partial data only with a matching strong validator and exact, known byte boundaries. A 200 with the same strong tag must cover the saved prefix even if the total was unknown. A 416 can confirm completion only when the total equals the local length.
 
 ```text
 pub fn Resume.check(resume: Resume, response: Response) -> Action fails { Error }

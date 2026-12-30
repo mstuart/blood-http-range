@@ -93,3 +93,12 @@ pub fn check_etags(
     }
     .Proceed
 }
+
+/// Serialize one tag without treating backslashes as escape characters.
+pub fn EntityTag.format(tag: EntityTag) -> str fails { Error } {
+    let prefix = if tag.weak { "W/" } else { "" }
+    if tag.opaque.len() > MAX_FIELD_BYTES - prefix.len() - 2 { fail .FieldTooLong }
+    let field = "$prefix\"${tag.opaque}\""
+    let _ = parse_etag(field)?
+    field
+}

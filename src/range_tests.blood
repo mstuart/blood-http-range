@@ -149,3 +149,16 @@ test "normalization preserves the exact requested byte set on small resources" {
         }
     }
 }
+
+test "count only selected bytes and reject oversized manual plans" {
+    assert select("", std.u64.MAX)?.selected_bytes()? == std.u64.MAX
+    assert select("bytes=9-", 9)?.selected_bytes()? == 0
+    assert select("bytes=0-1,1-2,5-6", 9)?.selected_bytes()? == 5
+    let plan = Selection { status: 206, size: 300 }
+    for i in 0u64..MAX_RANGES {
+        plan.ranges.push(Span { start: 2 * i, end: 2 * i + 1 })
+    }
+    assert plan.selected_bytes()? == MAX_RANGES
+    plan.ranges.push(Span { start: 290, end: 291 })
+    assert (try plan.content_range()) is .Err(.TooManyRanges)
+}

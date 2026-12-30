@@ -31,15 +31,17 @@ pub enum Action {
     Complete,
 }
 
-priv fn validate_prefix(resume: Resume) fails { Error } {
-    if parse_etag(resume.etag)?.weak { fail .InvalidTag }
+priv fn validate_prefix(resume: Resume) -> EntityTag fails { Error } {
+    let saved_tag = parse_etag(resume.etag)?
+    if saved_tag.weak { fail .InvalidTag }
     if resume.size is .Some(size) && resume.offset > size { fail .OffsetMismatch }
+    saved_tag
 }
 
 /// The Range request value. Also send resume.etag as If-Range and request
 /// identity encoding. No file or network operations are performed.
 pub fn Resume.range(resume: Resume) -> str fails { Error } {
-    validate_prefix(resume)?
+    let _ = validate_prefix(resume)?
     "bytes=${resume.offset}-"
 }
 
@@ -51,7 +53,7 @@ priv fn check_total(resume: Resume, total: u64) fails { Error } {
 /// only with a matching strong validator and exact, known byte boundaries.
 /// A 416 can confirm completion only when the total equals the local length.
 pub fn Resume.check(resume: Resume, response: Response) -> Action fails { Error } {
-    validate_prefix(resume)?
+    let saved_tag = validate_prefix(resume)?
     if response.multipart { fail .InvalidResponse }
     if response.content_length is .Some(length) && response.body_len != length {
         fail .LengthMismatch
@@ -62,12 +64,16 @@ pub fn Resume.check(resume: Resume, response: Response) -> Action fails { Error 
     }
     let same = false
     if response.etag is .Some(tag) {
-        let _ = parse_etag(tag)?
-        same = if_range_matches(resume.etag, tag)
+        let received = parse_etag(tag)?
+        same = received == saved_tag
     }
     if response.status == 200 {
         if response.content_range is .Some(_) { fail .InvalidResponse }
-        if same { check_total(resume, response.body_len)? }
+        if same {
+            // Even without a known total, the stored prefix must fit.
+            if response.body_len < resume.offset { fail .LengthMismatch }
+            check_total(resume, response.body_len)?
+        }
         return .Replace
     }
     if response.status != 206 && response.status != 416 { fail .InvalidResponse }
