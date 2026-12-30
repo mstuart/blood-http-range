@@ -4,7 +4,7 @@ Use the `httprange` namespace with Blood 0.0.27. The [guide](guide.md) shows how
 
 ## Limits
 
-A field can contain up to 16,384 bytes. Selection accepts 16 ranges by default and at most 128. Positions use `u64`. The server handles only strong ETags for If-Range. A date falls back to the whole representation.
+A field can contain up to 16,384 bytes. Set `max_ranges` from 1 to 128. The default is 16 members before sorting or merging. Positions use `u64`. The server handles only strong ETags for If-Range. A date falls back to the whole representation.
 
 ## Functions and methods
 
@@ -26,7 +26,7 @@ pub fn Resume.check(resume: Resume, response: Response) -> Action fails { Error 
 
 ### Resume.range
 
-The Range request value. Also send resume.etag as If-Range and request identity encoding. No file or network operations are performed.
+Return `bytes=<offset>-`. Send `resume.etag` as `If-Range` and request identity encoding. This method validates the saved prefix metadata without accessing the file or network.
 
 ```text
 pub fn Resume.range(resume: Resume) -> str fails { Error }
@@ -58,7 +58,7 @@ pub fn Span.len(span: Span) -> u64
 
 ### Spec.resolve
 
-Resolve one spec against size. None means it selects no bytes.
+Resolve one specification against `size`. `.None` means it selects no bytes.
 
 ```text
 pub fn Spec.resolve(spec: Spec, size: u64) -> Option<Span> fails { Error }
@@ -69,7 +69,9 @@ pub fn Spec.resolve(spec: Spec, size: u64) -> Option<Span> fails { Error }
 Evaluate ETag conditions for a GET of an existing representation, even if the server has no tag for it. If-Match uses strong comparison, then If-None-Match uses weak comparison. The wildcard matches the resource.
 
 ```text
-pub fn check_etags( etag: Option<str>, if_match: Option<str> = .None, if_none_match: Option<str> = .None, ) -> Precondition fails { Error }
+pub fn check_etags(
+    etag: Option<str>, if_match: Option<str> = .None, if_none_match: Option<str> = .None,
+) -> Precondition fails { Error }
 ```
 
 ### format_range
@@ -114,10 +116,12 @@ pub fn parse_range(value: str, max_ranges: u64 = 16) -> Vec<Spec> fails { Error 
 
 ### select
 
-Select a response for an existing representation after other preconditions. Pass "" for an absent Range. Malformed syntax, unknown units or an unmet If-Range condition select 200. Limits and control characters are errors.
+Select a response for an existing representation after other preconditions. Pass `""` for an absent `Range`. Malformed syntax, unknown units, or an unmet `If-Range` condition select 200. A valid set with no matching bytes selects 416. Otherwise the result is 206 with sorted, merged spans.
+
+Unlike `parse_range`, `select` can compare endpoints above `u64` before limiting them to the representation. It checks the length and controls of supplied `Options` fields even for a full response.
 
 ```text
-pub fn select(value: str, size: u64, options: Options = Options
+pub fn select(value: str, size: u64, options: Options = Options {}) -> Selection fails { Error }
 ```
 
 ## Types and errors
@@ -158,7 +162,17 @@ pub struct EntityTag {
 
 ### Error
 
-Errors omit field values, which can include sensitive validators.
+Errors omit field values, which can include sensitive validators. Keep the original file unchanged when a resume check fails.
+
+| Failure                                       | What to check                                                                                              |
+| --------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| `FieldTooLong`, `InvalidControl`              | Check the field size. Reject DEL and ASCII controls other than horizontal tab.                             |
+| `InvalidLimit`, `TooManyRanges`               | Check `max_ranges` and count the requested members before merging.                                         |
+| `UnsupportedUnit`, `InvalidRange`, `Overflow` | Use the `bytes` unit, ordered endpoints, and integers that fit `u64` for strict parsing.                   |
+| `InvalidTag`, `ValidatorMismatch`             | Check ETag syntax. A 206 or 416 must carry the same strong ETag as the saved prefix.                       |
+| `InvalidResponse`                             | Check the status and `Content-Range` form. Resume requires a single part and a known total for 206 or 416. |
+| `OffsetMismatch`, `LengthMismatch`            | Compare the saved offset, complete size, selected span, and actual and declared body lengths.              |
+| `UnexpectedEncoding`                          | Request identity encoding and verify the returned `Content-Encoding`.                                      |
 
 ```text
 pub enum Error {
@@ -204,7 +218,7 @@ pub enum Precondition {
 
 ### Response
 
-Metadata for one fully received response. Supply single field values after checking for duplicates. body_len counts actual bytes received.
+Metadata for one fully received response. Supply single field values after checking for duplicates. `body_len` counts actual bytes received. Set `multipart` from the response media type. The default `false` assumes a single part.
 
 ```text
 pub struct Response {

@@ -1,8 +1,25 @@
 # Range guide
 
-Choose the right status, merge byte ranges and verify the next piece of a download.
+On the server, [check preconditions](#check-etag-conditions-first) before selecting bytes. On the client, [verify the response](#resume-a-download) before updating your file. Run the examples in the [starter project](start.md) or use `bash scripts/check-examples.sh` from the library root to include the HTTP client stub.
 
-Run `bash scripts/check-examples.sh` in the library root to try each example in a separate consumer package. Start with the [installation instructions](start.md).
+## Distinguish invalid syntax from a miss
+
+A reversed pair of offsets makes the whole field invalid. The server can ignore it and send a full response. A range starting at the exact length of a file is valid but selects no bytes.
+
+```blood
+namespace examples
+
+test "distinguish a malformed range from a miss" {
+    let malformed = httprange.select("bytes=9-5", 10)?
+    assert malformed.status == 200u16
+    assert malformed.content_range()? == .None
+    let miss = httprange.select("bytes=10-", 10)?
+    assert miss.status == 416u16
+    assert miss.content_range()? == .Some("bytes */10")
+}
+```
+
+This assumes the request passes `If-Range`. A stale validator selects the full response even if the requested offset exceeds the current size.
 
 ## Combine requested intervals
 
@@ -72,7 +89,7 @@ test "validate a partial response before appending" {
 }
 ```
 
-Check the fully received response before writing. Reject duplicate fields and supply the actual body length, Content-Range, ETag, Content-Encoding, any declared Content-Length, and whether the response is multipart. The client example shows how to extract these values.
+Check the fully received response before writing. Reject duplicate fields and supply the actual body length, Content-Range, ETag, Content-Encoding, any declared Content-Length, and whether the response is multipart. The [client example](#reject-signed-malformed-and-overflowing-lengths-before-resuming) shows how to extract these values.
 
 | Action          | What to do                                                                                                                 |
 | --------------- | -------------------------------------------------------------------------------------------------------------------------- |
@@ -84,7 +101,9 @@ On an error, keep the original data unchanged. The helper rejects an append if t
 
 ## Reject signed malformed and overflowing lengths before resuming
 
-Test the client with a controlled partial response. Ask for identity encoding so the offset matches the bytes on disk.
+Use `bash scripts/check-examples.sh` from the library root for this example. The script includes Blood's `http` package and sets up its capability grants.
+
+The stub returns six bytes starting at offset four. The client checks raw entries for duplicate fields and invalid UTF-8. It accepts only ASCII digits in `Content-Length` because `parse_u64` alone accepts a leading plus sign. Set `body_len` from the received bytes even when the header is present.
 
 ```blood
 namespace examples
@@ -156,4 +175,4 @@ test "check a resumed download through the Blood HTTP client" {
 }
 ```
 
-See the [API reference](api.md) for the complete list of declarations.
+The expected result is `.Append(10)`. If the server sends compressed bytes despite `Accept-Encoding: identity`, `Resume.check` fails with `.UnexpectedEncoding`. Keep the original file and check the [response errors](api.md#error) before retrying.

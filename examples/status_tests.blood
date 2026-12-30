@@ -1,0 +1,10 @@
+namespace examples
+
+test "distinguish a malformed range from a miss" {
+    let malformed = httprange.select("bytes=9-5", 10)?
+    assert malformed.status == 200u16
+    assert malformed.content_range()? == .None
+    let miss = httprange.select("bytes=10-", 10)?
+    assert miss.status == 416u16
+    assert miss.content_range()? == .Some("bytes */10")
+}
