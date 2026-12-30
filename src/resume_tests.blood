@@ -1,0 +1,130 @@
+namespace httprange
+
+priv fn saved() -> Resume {
+    Resume { offset: 4, size: .Some(10), etag: "\"v2\"" }
+}
+
+priv fn partial() -> Response {
+    Response {
+        status: 206,
+        body_len: 6,
+        etag: .Some("\"v2\""),
+        content_range: .Some("bytes 4-9/10"),
+    }
+}
+
+test "resume uses the exact local length and accepts partial progress" {
+    let local = saved()
+    assert local.range()? == "bytes=4-"
+    let response = partial()
+    assert local.check(response)? == .Append(10)
+    response.body_len = 2
+    response.content_range = .Some("bytes 4-5/10")
+    response.content_length = .Some(2)
+    response.content_encoding = .Some("Identity")
+    assert local.check(response)? == .Append(6)
+    local.size = .None
+    assert local.check(response)? == .Append(6)
+}
+
+test "resume needs a strong stored validator and a plausible local offset" {
+    let local = saved()
+    local.offset = 11
+    assert (try local.range()) is .Err(.OffsetMismatch)
+    assert (try local.check(partial())) is .Err(.OffsetMismatch)
+    local.offset = 0
+    assert local.range()? == "bytes=0-"
+    local.etag = "W/\"v2\""
+    assert (try local.range()) is .Err(.InvalidTag)
+    assert (try local.check(partial())) is .Err(.InvalidTag)
+    local.etag = "v2"
+    assert (try local.range()) is .Err(.InvalidTag)
+}
+
+test "missing, weak and changed ETags cannot authorize an append" {
+    let response = partial()
+    response.etag = .None
+    assert (try saved().check(response)) is .Err(.ValidatorMismatch)
+    response.etag = .Some("W/\"v2\"")
+    assert (try saved().check(response)) is .Err(.ValidatorMismatch)
+    response.etag = .Some("\"v3\"")
+    assert (try saved().check(response)) is .Err(.ValidatorMismatch)
+    response.etag = .Some("\"v2\", \"v3\"")
+    assert (try saved().check(response)) is .Err(.InvalidTag)
+}
+
+test "resume checks actual, declared and total lengths independently" {
+    let response = partial()
+    response.content_length = .Some(5)
+    assert (try saved().check(response)) is .Err(.LengthMismatch)
+    response.content_length = .None
+    response.body_len = 5
+    assert (try saved().check(response)) is .Err(.LengthMismatch)
+    response.body_len = 7
+    assert (try saved().check(response)) is .Err(.LengthMismatch)
+    response.body_len = 6
+    response.content_range = .Some("bytes 4-9/11")
+    assert (try saved().check(response)) is .Err(.LengthMismatch)
+    response.content_range = .Some("bytes 3-8/10")
+    assert (try saved().check(response)) is .Err(.OffsetMismatch)
+    response.content_range = .Some("bytes 5-9/10")
+    assert (try saved().check(response)) is .Err(.OffsetMismatch)
+}
+
+test "resume rejects ambiguous or differently encoded responses" {
+    let response = partial()
+    response.multipart = true
+    assert (try saved().check(response)) is .Err(.InvalidResponse)
+    response.multipart = false
+    response.content_encoding = .Some("gzip")
+    assert (try saved().check(response)) is .Err(.UnexpectedEncoding)
+    response.content_encoding = .None
+    response.content_range = .None
+    assert (try saved().check(response)) is .Err(.InvalidResponse)
+    for field in ["bytes 4-9/*", "bytes */10", "bytes 4-9/10, bytes 0-3/10", "bytes 9-4/10"] {
+        response.content_range = .Some(field.clone())
+        assert (try saved().check(response)) is .Err(_)
+    }
+    for status in [204u16, 301, 304, 412, 500] {
+        response.status = status
+        assert (try saved().check(response)) is .Err(.InvalidResponse)
+    }
+}
+
+test "a complete 200 replaces the old file and never appends to it" {
+    let response = Response { status: 200, body_len: 12 }
+    assert saved().check(response)? == .Replace
+    response.etag = .Some("\"v3\"")
+    assert saved().check(response)? == .Replace
+    response.etag = .Some("\"v2\"")
+    assert (try saved().check(response)) is .Err(.LengthMismatch)
+    response.body_len = 10
+    assert saved().check(response)? == .Replace
+    response.content_range = .Some("bytes 0-9/10")
+    assert (try saved().check(response)) is .Err(.InvalidResponse)
+}
+
+test "a 416 confirms completion only at the same exact length with the same tag" {
+    let response = Response {
+        status: 416, body_len: 23, content_range: .Some("bytes */10"), etag: .Some("\"v2\""),
+    }
+    assert (try saved().check(response)) is .Err(.OffsetMismatch)
+    let local = saved()
+    local.offset = 10
+    assert local.check(response)? == .Complete
+    response.etag = .None
+    assert (try local.check(response)) is .Err(.ValidatorMismatch)
+    response.etag = .Some("\"v2\"")
+    response.content_range = .Some("bytes 0-9/10")
+    assert (try local.check(response)) is .Err(.InvalidResponse)
+    response.content_range = .Some("bytes */9")
+    assert (try local.check(response)) is .Err(.LengthMismatch)
+}
+
+test "a single final byte at the maximum size never overflows" {
+    let local = Resume { offset: std.u64.MAX - 1, etag: "\"v2\"" }
+    let response = partial()
+    response.content_range = .Some("bytes 18446744073709551614-18446744073709551614/18446744073709551615")
+    response.body_len = 1
+    assert local.check(response)? == .Append(std.u64.MAX)
+}

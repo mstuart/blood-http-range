@@ -1,0 +1,13 @@
+namespace examples
+
+test "send a full response for a stale download" {
+    let current = "\"release-2\""
+    let state = httprange.check_etags(.Some(current.clone()), .None, .Some("\"release-1\""))?
+    assert state == .Proceed
+    let plan = httprange.select("bytes=4-", 10, httprange.Options {
+        etag: .Some(current),
+        if_range: .Some("\"release-1\""),
+    })?
+    assert plan.status == 200u16
+    assert plan.content_range()? == .None
+}

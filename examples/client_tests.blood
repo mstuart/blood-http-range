@@ -1,0 +1,67 @@
+namespace examples
+
+priv fn single(fields: http.ClientHeaders, name: str) -> Option<str> fails { httprange.Error } {
+    let result: Option<str> = .None
+    for field in fields.entries() {
+        if !field.name.eq_ignore_ascii_case(name) { continue }
+        if result is .Some(_) { fail .InvalidResponse }
+        if field.value.len() > httprange.MAX_FIELD_BYTES { fail .FieldTooLong }
+        let value = try { std.text.from_utf8_slice(field.value.view_of())? } catch { _ => fail .InvalidResponse }
+        result = .Some(value)
+    }
+    result
+}
+
+// HTTP Content-Length is one or more decimal digits. The numeric parser
+// also accepts a leading plus sign, so check the field grammar first.
+priv fn content_length(value: str) -> u64 fails { httprange.Error } {
+    if value.is_empty() { fail .InvalidResponse }
+    let raw: [u8] = value
+    for b in raw {
+        if !std.text.is_ascii_digit(b) { fail .InvalidResponse }
+    }
+    try { std.text.parse_u64(value)? } catch { _ => fail .Overflow }
+}
+
+test "reject signed malformed and overflowing lengths before resuming" {
+    assert content_length("006")? == 6
+    assert content_length("18446744073709551615")? == std.u64.MAX
+    for bad in ["", "+6", "-6", "6, 6", "6.0", "6\r", "６"] {
+        assert (try content_length(bad)) is .Err(.InvalidResponse)
+    }
+    assert (try content_length("18446744073709551616")) is .Err(.Overflow)
+}
+
+test "check a resumed download through the Blood HTTP client" {
+    provide { http.Client.Stub(http.ClientStubConfig.empty()) } {
+        let saved = httprange.Resume { offset: 4, etag: "\"v2\"", size: .Some(10) }
+        let fields = http.ClientHeaders.new()
+        fields.set("Content-Range", "bytes 4-9/10")?
+        fields.set("ETag", "\"v2\"")?
+        fields.set("Content-Length", "6")?
+        http.ClientStubCtrl.add_route(http.StubRoute.ok(
+            .Get, .Target { target: "/file" }, 206u16,
+            move fields, std.bytes.of_str("456789"),
+        ))
+        let req = http.ClientRequest.get("https://files.test/file")
+            .with_header("Range", saved.range()?)?
+            .with_header("If-Range", saved.etag)?
+            .with_header("Accept-Encoding", "identity")?
+        let res = http.Client.execute(req)?
+        let content_type = single(res.headers, "Content-Type")? ?? ""
+        let length: Option<u64> = .None
+        if single(res.headers, "Content-Length")? is .Some(value) {
+            length = .Some(content_length(value)?)
+        }
+        let response = httprange.Response {
+            status: res.status,
+            etag: single(res.headers, "ETag")?,
+            content_range: single(res.headers, "Content-Range")?,
+            content_length: length,
+            content_encoding: single(res.headers, "Content-Encoding")?,
+            multipart: std.text.ascii_lower_str(std.text.trim(content_type)).starts_with("multipart/"),
+            body_len: res.body.len(),
+        }
+        assert saved.check(response)? == .Append(10)
+    }
+}

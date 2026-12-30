@@ -1,0 +1,14 @@
+namespace examples
+
+test "validate a partial response before appending" {
+    let saved = httprange.Resume { offset: 4, etag: "\"release-2\"", size: .Some(10) }
+    assert saved.range()? == "bytes=4-"
+    let response = httprange.Response {
+        status: 206,
+        etag: .Some("\"release-2\""),
+        content_range: .Some("bytes 4-9/10"),
+        content_length: .Some(6),
+        body_len: 6,
+    }
+    assert saved.check(response)? == .Append(10)
+}

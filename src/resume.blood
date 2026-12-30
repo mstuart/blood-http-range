@@ -1,0 +1,91 @@
+namespace httprange
+
+/// A local prefix of an identity-encoded representation. Keep the original
+/// strong ETag alongside the bytes. Offset is the exact local byte count.
+@derive(Eq, Show)
+pub struct Resume {
+    pub offset: u64,
+    pub etag: str,
+    pub size: Option<u64> = .None,
+}
+
+/// Metadata for one fully received response. Supply single field values
+/// after checking for duplicates. body_len counts actual bytes received.
+@derive(Eq, Show)
+pub struct Response {
+    pub status: u16,
+    pub body_len: u64,
+    pub content_range: Option<str> = .None,
+    pub etag: Option<str> = .None,
+    pub content_length: Option<u64> = .None,
+    pub content_encoding: Option<str> = .None,
+    pub multipart: bool = false,
+}
+
+/// Replace the entire local copy, append at the requested offset and use
+/// the returned next offset, or keep the existing complete copy.
+@derive(Copy, Eq, Show)
+pub enum Action {
+    Replace,
+    Append(u64),
+    Complete,
+}
+
+priv fn validate_prefix(resume: Resume) fails { Error } {
+    if parse_etag(resume.etag)?.weak { fail .InvalidTag }
+    if resume.size is .Some(size) && resume.offset > size { fail .OffsetMismatch }
+}
+
+/// The Range request value. Also send resume.etag as If-Range and request
+/// identity encoding. No file or network operations are performed.
+pub fn Resume.range(resume: Resume) -> str fails { Error } {
+    validate_prefix(resume)?
+    "bytes=${resume.offset}-"
+}
+
+priv fn check_total(resume: Resume, total: u64) fails { Error } {
+    if resume.size is .Some(size) && total != size { fail .LengthMismatch }
+}
+
+/// Check a response to the open-ended range request. Accept partial data
+/// only with a matching strong validator and exact, known byte boundaries.
+/// A 416 can confirm completion only when the total equals the local length.
+pub fn Resume.check(resume: Resume, response: Response) -> Action fails { Error } {
+    validate_prefix(resume)?
+    if response.multipart { fail .InvalidResponse }
+    if response.content_length is .Some(length) && response.body_len != length {
+        fail .LengthMismatch
+    }
+    if response.content_encoding is .Some(value) {
+        check_field(value)?
+        if !std.text.trim_view(value).eq_ignore_ascii_case("identity") { fail .UnexpectedEncoding }
+    }
+    let same = false
+    if response.etag is .Some(tag) {
+        let _ = parse_etag(tag)?
+        same = if_range_matches(resume.etag, tag)
+    }
+    if response.status == 200 {
+        if response.content_range is .Some(_) { fail .InvalidResponse }
+        if same { check_total(resume, response.body_len)? }
+        return .Replace
+    }
+    if response.status != 206 && response.status != 416 { fail .InvalidResponse }
+    if !same { fail .ValidatorMismatch }
+    let .Some(header) = response.content_range else { fail .InvalidResponse }
+    let parsed = parse_content_range(header)?
+    if response.status == 416 {
+        let .Unsatisfied(size) = parsed else { fail .InvalidResponse }
+        check_total(resume, size)?
+        if size != resume.offset { fail .OffsetMismatch }
+        return .Complete
+    }
+    let .Bytes(first, last, total) = parsed else { fail .InvalidResponse }
+    let .Some(size) = total else { fail .InvalidResponse }
+    check_total(resume, size)?
+    if first != resume.offset { fail .OffsetMismatch }
+    // A known total requires last < size, so last + 1 fits even at u64.MAX.
+    let next = last + 1
+    if response.body_len != next - first { fail .LengthMismatch }
+    .Append(next)
+}

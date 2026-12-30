@@ -1,0 +1,10 @@
+namespace examples
+
+test "serve the first five bytes" {
+    let data: [u8] = "hello world"
+    let plan = httprange.select("bytes=0-4", data.len())?
+    assert plan.status == 206u16
+    assert plan.content_range()? == .Some("bytes 0-4/11")
+    let part = plan.ranges[0]
+    assert std.bytes.eq(data[part.start..part.end], "hello")
+}

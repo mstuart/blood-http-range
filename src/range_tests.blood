@@ -1,0 +1,151 @@
+namespace httprange
+
+test "strict range syntax preserves forms, order, and duplicate members" {
+    let specs = parse_range(" \tBYTES=007-009 \t, -2,  3-, -2  " )?
+    assert specs.len() == 4
+    assert specs[0] == .Closed(7, 9)
+    assert specs[1] == .Suffix(2)
+    assert specs[2] == .Open(3)
+    assert specs[3] == .Suffix(2)
+    assert format_range(specs)? == "bytes=7-9, -2, 3-, -2"
+    assert parse_range(format_range(specs)?)? == specs
+    assert Spec.Closed(1, 3).resolve(2)? == .Some(Span { start: 1, end: 2 })
+    assert Spec.Suffix(55).resolve(2)? == .Some(Span { start: 0, end: 2 })
+    assert Spec.Open(2).resolve(2)? == .None
+}
+
+test "invalid syntax and unknown units select the full representation" {
+    for value in ["", " ", "items=0-1", "bytes", "bytes=", "bytes =0-1", "bytes= 0-1",
+        "bytes=0 -1", "bytes=0- 1", "bytes=0-1,", "bytes=,0-1", "bytes=0-1,,3-4", "bytes=0-1, nonsense",
+        "bytes=-", "bytes=--", "bytes=+1-4", "bytes=3-1", "bytes=9-008", "bytes=6", "bytes=0-é",
+        "bytes=é-1", "bytes=1-3;4-5", "bytes=1-2=3", "bytes=0-1,3-2"] {
+        assert (try parse_range(value)) is .Err(_)
+        let plan = select(value, 10)?
+        assert plan.status == 200
+        assert plan.ranges.is_empty()
+        assert plan.content_range()? == .None
+    }
+    assert (try parse_range("items=4-9")) is .Err(.UnsupportedUnit)
+    assert (try Spec.Closed(9, 1).resolve(10)) is .Err(.InvalidRange)
+    assert (try format_range([.Closed(1, 0)])) is .Err(.InvalidRange)
+    assert (try format_range([])) is .Err(.InvalidRange)
+}
+
+test "request ranges check control characters and resource limits before merging" {
+    assert (try select("bytes=0-2\r\n", 10)) is .Err(.InvalidControl)
+    assert (try select("bytes=\u{7f}1-", 10)) is .Err(.InvalidControl)
+    assert (try select("bytes=0-1", 1, max_ranges: 0)) is .Err(.InvalidLimit)
+    assert (try parse_range("bytes=0-1", 129)) is .Err(.InvalidLimit)
+    let repeated = std.text.repeat("1-2,", 127)
+    let full = "bytes=${repeated}1-2"
+    assert (try parse_range(full)) is .Err(.TooManyRanges)
+    assert select(full, 10, max_ranges: 128)?.ranges.len() == 1
+    assert (try select("$full,0-1", 10, max_ranges: 128)) is .Err(.TooManyRanges)
+    assert (try select("bytes=100-101,102-103", 1, max_ranges: 1)) is .Err(.TooManyRanges)
+    assert (try format_range([.Open(3), .Open(3)], 1)) is .Err(.TooManyRanges)
+    let padding = std.text.repeat("0", MAX_FIELD_BYTES - "bytes=1-".len())
+    assert parse_range("bytes=${padding}1-")?[0] == .Open(1)
+    assert (try select("bytes=${padding}11-", 12)) is .Err(.FieldTooLong)
+}
+
+test "control and size checks apply before a full response fallback" {
+    let over = std.text.repeat("x", MAX_FIELD_BYTES + 1)
+    for value in ["", "bogus", "items=0-1", "bytes=3-1", "bytes=1-"] {
+        assert (try select(value, 10, if_range: .Some("bad\n"))) is .Err(.InvalidControl)
+        assert (try select(value, 10, etag: .Some("bad\r"))) is .Err(.InvalidControl)
+        assert (try select(value, 10, if_range: .Some(over.clone()))) is .Err(.FieldTooLong)
+        assert (try select(value, 10, etag: .Some(over.clone()))) is .Err(.FieldTooLong)
+    }
+    assert select("bogus", 10, if_range: .Some("invalid tag"))?.status == 200
+}
+
+test "a zero length resource or an entirely unsatisfiable set selects 416" {
+    for value in ["bytes=0-0", "bytes=-1", "bytes=0-", "bytes=-0", "bytes=4-8,-4"] {
+        let plan = select(value, 0)?
+        assert plan.status == 416
+        assert plan.ranges.is_empty()
+        assert plan.content_range()? == .Some("bytes */0")
+    }
+    let none = select("bytes=20-, 21-28, -0", 20)?
+    assert none.status == 416
+    assert none.content_range()? == .Some("bytes */20")
+}
+
+test "selection uses half-open spans and inclusive response endpoints" {
+    let data: [u8] = "hello world"
+    let plan = select("bytes=6-90", data.len())?
+    assert plan.status == 206
+    assert plan.content_range()? == .Some("bytes 6-10/11")
+    let span = plan.ranges[0]
+    assert span.len() == 5
+    assert std.bytes.eq(data[span.start..span.end], "world")
+    assert select("bytes=0-0", 1)?.content_range()? == .Some("bytes 0-0/1")
+    assert select("bytes=-100", 11)?.content_range()? == .Some("bytes 0-10/11")
+}
+
+test "multiple ranges discard misses, sort and merge overlaps, duplicates and adjacency" {
+    let plan = select("bytes=100-,8-9,4-6,1-4,2-3,5-6,7-7,1-4,-2", 15)?
+    assert plan.status == 206
+    assert plan.ranges.len() == 2
+    assert plan.content_range()? == .None
+    assert plan.ranges[0] == Span { start: 1, end: 10 }
+    assert plan.ranges[1] == Span { start: 13, end: 15 }
+    assert plan.ranges[1].content_range(plan.size)? == "bytes 13-14/15"
+    assert select("bytes=-2,0-7,25-", 10)?.content_range()? == .Some("bytes 0-9/10")
+}
+
+test "request numerals above u64 are compared before clamping to actual data" {
+    let max = std.u64.MAX
+    let big = "18446744073709551616"
+    let bigger = "18446744073709551617"
+    assert (try parse_range("bytes=0-$big")) is .Err(.Overflow)
+    assert select("bytes=$big-", max)?.status == 416
+    assert select("bytes=$big-$bigger", max)?.status == 416
+    assert select("bytes=$bigger-$big", max)?.status == 200
+    assert select("bytes=$big-9", max)?.status == 200
+    assert select("bytes=-$big", max)?.ranges[0].len() == max
+    assert select("bytes=0-$big", 3)?.content_range()? == .Some("bytes 0-2/3")
+    let one = select("bytes=18446744073709551614-18446744073709551615", max)?
+    assert one.ranges[0].end == max
+    assert one.ranges[0].len() == 1
+    assert one.content_range()? == .Some("bytes 18446744073709551614-18446744073709551614/18446744073709551615")
+}
+
+test "hand-built invalid spans cannot underflow or produce invalid fields" {
+    let reversed = Span { start: 9, end: 7 }
+    assert reversed.len() == 0
+    assert (try reversed.content_range(10)) is .Err(.InvalidRange)
+    let empty = Span { start: 0, end: 0 }
+    assert (try empty.content_range(0)) is .Err(.InvalidRange)
+    let outside = Span { start: 0, end: 9 }
+    assert (try outside.content_range(8)) is .Err(.InvalidRange)
+    let missing = Selection { status: 206, size: 1 }
+    assert (try missing.content_range()) is .Err(.InvalidResponse)
+    let multi = Selection { status: 206, size: 20, ranges: [outside, outside] }
+    assert (try multi.content_range()) is .Err(.InvalidRange)
+}
+
+test "normalization preserves the exact requested byte set on small resources" {
+    for size in 0u64..=9u64 {
+        for first in 0u64..=10u64 {
+            for suffix in 0u64..=10u64 {
+                let last = first + 2
+                let plan = select("bytes=-$suffix,$first-$last,4-5", size)?
+                let previous = 0u64
+                for span in plan.ranges {
+                    assert span.start < span.end && span.end <= size
+                    assert previous == 0 || span.start > previous
+                    previous = span.end
+                }
+                for i in 0u64..size {
+                    let expected = (first <= i && i <= last) || (4 <= i && i <= 5) || (size - i <= suffix)
+                    let present = false
+                    for span in plan.ranges {
+                        if span.start <= i && i < span.end { present = true }
+                    }
+                    assert present == expected
+                }
+            }
+        }
+    }
+}

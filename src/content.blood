@@ -1,0 +1,50 @@
+namespace httprange
+
+/// A satisfied range includes both endpoints. None means the complete
+/// length is unknown. An unsatisfied range always reports a known length.
+@derive(Copy, std.Eq, std.Show)
+pub enum ContentRange {
+    Bytes(u64, u64, Option<u64>),
+    Unsatisfied(u64),
+}
+
+priv fn check_bounds(first: u64, last: u64, length: Option<u64>) fails { Error } {
+    if last < first { fail .InvalidRange }
+    if length is .Some(size) && last >= size { fail .InvalidRange }
+}
+
+/// Decode a Content-Range in bytes. Positions and lengths must fit u64.
+pub fn parse_content_range(value: str) -> ContentRange fails { Error } {
+    check_field(value)?
+    let field = std.text.trim_view(value)
+    let raw: [u8] = field
+    if raw.len() < 9 || raw[5] != ' ' { fail .InvalidRange }
+    // Split before slicing any str, so malformed UTF-8 boundaries never trap.
+    let unit = try { std.bytes.to_str(raw[..5])? } catch { _ => fail .InvalidRange }
+    if !unit.eq_ignore_ascii_case("bytes") { fail .InvalidRange }
+    let parts = try { std.text.split_once(field[6..], "/")? } catch { _ => fail .InvalidRange }
+    if parts.before == "*" {
+        return .Unsatisfied(number(digits(parts.after)?, false)?)
+    }
+    let bounds = try { std.text.split_once(parts.before, "-")? } catch { _ => fail .InvalidRange }
+    let first = number(digits(bounds.before)?, false)?
+    let last = number(digits(bounds.after)?, false)?
+    let length: Option<u64> = if parts.after == "*" {
+        .None
+    } else {
+        .Some(number(digits(parts.after)?, false)?)
+    }
+    check_bounds(first, last, length)?
+    .Bytes(first, last, length)
+}
+
+/// Format a single Content-Range and reject impossible endpoint combinations.
+pub fn ContentRange.format(range: ContentRange) -> str fails { Error } {
+    match range {
+        .Unsatisfied(size) => "bytes */$size",
+        .Bytes(first, last, length) => {
+            check_bounds(first, last, length)?
+            if length is .Some(size) { "bytes $first-$last/$size" } else { "bytes $first-$last/*" }
+        },
+    }
+}

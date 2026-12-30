@@ -1,0 +1,95 @@
+namespace httprange
+
+/// A parsed ETag. The opaque portion excludes the double quotes.
+/// Backslashes inside a tag are ordinary bytes, never escape characters.
+@derive(Eq, Show)
+pub struct EntityTag {
+    pub weak: bool = false,
+    pub opaque: str,
+}
+
+priv fn ows(raw: [u8], mut at: u64) {
+    while at < raw.len() && (raw[at] == ' ' || raw[at] == '\t') { at += 1 }
+}
+
+priv fn read_tag(value: str, mut at: u64) -> EntityTag fails { Error } {
+    let raw: [u8] = value
+    let weak = at + 1 < raw.len() && raw[at] == 'W' && raw[at + 1] == '/'
+    if weak { at += 2 }
+    if at == raw.len() || raw[at] != '"' { fail .InvalidTag }
+    at += 1
+    let start = at
+    while at < raw.len() && raw[at] != '"' {
+        if raw[at] < 33 || raw[at] == 127 { fail .InvalidTag }
+        at += 1
+    }
+    if at == raw.len() { fail .InvalidTag }
+    let opaque = value[start..at].clone()
+    at += 1
+    EntityTag { weak, opaque }
+}
+
+/// Parse exactly one entity tag, permitting outer spaces and horizontal tabs.
+pub fn parse_etag(value: str) -> EntityTag fails { Error } {
+    check_field(value)?
+    let at = 0u64
+    ows(value, mut at)
+    let tag = read_tag(value, mut at)?
+    ows(value, mut at)
+    if at != value.len() { fail .InvalidTag }
+    tag
+}
+
+/// Strong comparison only. Dates, malformed tags and weak tags never match.
+pub fn if_range_matches(value: str, etag: str) -> bool {
+    let .Ok(candidate) = try parse_etag(value) else { return false }
+    if candidate.weak { return false }
+    let .Ok(current) = try parse_etag(etag) else { return false }
+    !current.weak && candidate.opaque == current.opaque
+}
+
+priv fn matches_list(value: str, current: Option<EntityTag>, strong: bool) -> bool fails { Error } {
+    check_field(value)?
+    if std.text.trim_view(value) == "*" { return true }
+    let raw: [u8] = value
+    let at = 0u64
+    let found = false
+    loop {
+        ows(raw, mut at)
+        let candidate = read_tag(value, mut at)?
+        if current is .Some(tag) && candidate.opaque == tag.opaque {
+            if !strong || (!candidate.weak && !tag.weak) { found = true }
+        }
+        // Even after a match, validate all remaining members.
+        ows(raw, mut at)
+        if at == raw.len() { break }
+        if raw[at] != ',' { fail .InvalidTag }
+        at += 1
+    }
+    found
+}
+
+/// GET preconditions to evaluate before considering Range or If-Range.
+@derive(Copy, Eq, Show)
+pub enum Precondition {
+    Proceed,
+    NotModified,
+    PreconditionFailed,
+}
+
+/// Evaluate ETag conditions for a GET of an existing representation, even if
+/// the server has no tag for it. If-Match uses strong comparison, then
+/// If-None-Match uses weak comparison. The wildcard matches the resource.
+pub fn check_etags(
+    etag: Option<str>, if_match: Option<str> = .None, if_none_match: Option<str> = .None,
+) -> Precondition fails { Error } {
+    let current: Option<EntityTag> = .None
+    if etag is .Some(value) { current = .Some(parse_etag(value)?) }
+    if if_match is .Some(value) && !matches_list(value, current, true)? {
+        return .PreconditionFailed
+    }
+    if if_none_match is .Some(value) && matches_list(value, current, false)? {
+        return .NotModified
+    }
+    .Proceed
+}

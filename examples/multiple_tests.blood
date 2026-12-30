@@ -1,0 +1,10 @@
+namespace examples
+
+test "merge overlaps and find the last two bytes" {
+    let plan = httprange.select("bytes=-2, 2-5, 0-3, 40-", 12)?
+    assert plan.status == 206u16
+    assert plan.ranges.len() == 2u64
+    assert plan.content_range()? == .None
+    assert plan.ranges[0].content_range(plan.size)? == "bytes 0-5/12"
+    assert plan.ranges[1].content_range(plan.size)? == "bytes 10-11/12"
+}

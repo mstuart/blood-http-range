@@ -1,0 +1,55 @@
+namespace httprange
+
+test "entity tags retain opaque bytes, commas and literal backslashes" {
+    let parsed = parse_etag("\tW/\"a,b\\é\" " )?
+    assert parsed.weak && parsed.opaque == "a,b\\é"
+    assert parse_etag("\"\"")? == EntityTag { opaque: "" }
+    assert if_range_matches(" \"v1\"\t", "\"v1\"")
+    assert !if_range_matches("\"v1\"", "\"V1\"")
+    assert !if_range_matches("W/\"a\"", "W/\"a\"")
+    assert !if_range_matches("W/\"a\"", "\"a\"")
+    assert !if_range_matches("\"a\"", "W/\"a\"")
+}
+
+test "reject unquoted, malformed and multiple validator values" {
+    for bad in ["", "bare", "W/", "w/\"q\"", "W/ \"q\"", "\"a b\"", "\"a\tb\"", "\"x",
+        "\"a\\\"b\"", "\"a\", \"b\"", "*", "\"q\"\r\n", "\"x\u{7f}\""] {
+        assert (try parse_etag(bad)) is .Err(_)
+        assert !if_range_matches(bad, bad)
+    }
+}
+
+test "existing representation preconditions apply strong then weak comparison" {
+    assert check_etags(.None)? == .Proceed
+    assert check_etags(.None, .Some("*"))? == .Proceed
+    assert check_etags(.None, .None, .Some(" * "))? == .NotModified
+    assert check_etags(.None, .Some("\"v\""))? == .PreconditionFailed
+    assert check_etags(.Some("\"v\""), .Some("W/\"v\""))? == .PreconditionFailed
+    assert check_etags(.Some("W/\"v\""), .Some("\"v\""))? == .PreconditionFailed
+    assert check_etags(.Some("\"v\""), .Some("\"other\", \"v\""))? == .Proceed
+    assert check_etags(.Some("W/\"v\""), .None, .Some("\"v\""))? == .NotModified
+    assert check_etags(.Some("\"v\""), .None, .Some("\"w\", W/\"v\""))? == .NotModified
+    assert check_etags(.Some("\"a,b\""), .Some("\"a\", \"a,b\""))? == .Proceed
+    assert check_etags(.Some("\"v\""), .Some("\"w\""), .Some("*"))? == .PreconditionFailed
+    assert check_etags(.Some("\"v\""), .Some("\"v\""), .Some("*"))? == .NotModified
+}
+
+test "the complete ETag list must be well formed even after a match" {
+    for bad in ["", ",", "*, \"a\"", "\"a\",", "\"a\",*", "\"a\" \"b\"", "\"a\",, \"b\"", "\"a\", bad"] {
+        assert (try check_etags(.Some("\"a\""), .Some(bad.clone()))) is .Err(.InvalidTag)
+    }
+}
+
+test "If-Range uses only matching strong tags and takes precedence over 416" {
+    let current = "\"edition-3\""
+    let matched = Options { if_range: .Some(current.clone()), etag: .Some(current.clone()) }
+    assert select("bytes=2-", 8, matched)?.status == 206
+    assert select("bytes=20-", 8, matched)?.status == 416
+    for invalid in ["\"edition-1\"", "W/\"edition-3\"", "*", "Thu, 01 Jan 1970 00:00:00 GMT", ""] {
+        let options = Options { if_range: .Some(invalid.clone()), etag: .Some(current.clone()) }
+        assert select("bytes=2-", 8, options)?.status == 200
+        assert select("bytes=20-", 8, options)?.status == 200
+    }
+    assert select("bytes=2-", 8, if_range: .Some(current.clone()))?.status == 200
+    assert (try select("bytes=2-", 8, if_range: .Some("bad\n"))) is .Err(.InvalidControl)
+}

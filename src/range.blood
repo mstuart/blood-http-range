@@ -1,0 +1,242 @@
+/// Pure byte range selection for a GET of an existing representation.
+namespace httprange
+
+pub const MAX_FIELD_BYTES: u64 = 16384
+pub const MAX_RANGES: u64 = 128
+
+/// Errors omit field values, which can include sensitive validators.
+@derive(Copy, Eq, Show)
+pub enum Error {
+    FieldTooLong,
+    InvalidControl,
+    InvalidLimit,
+    TooManyRanges,
+    UnsupportedUnit,
+    InvalidRange,
+    Overflow,
+    InvalidTag,
+    InvalidResponse,
+    ValidatorMismatch,
+    OffsetMismatch,
+    LengthMismatch,
+    UnexpectedEncoding,
+}
+
+priv fn check_field(value: str) fails { Error } {
+    if value.len() > MAX_FIELD_BYTES { fail .FieldTooLong }
+    let raw: [u8] = value
+    for b in raw {
+        if (b < 32 && b != '\t') || b == 127 { fail .InvalidControl }
+    }
+}
+
+/// Requested endpoints are inclusive. Open(n) goes from n to the end.
+/// Suffix(n) requests the final n bytes of the representation.
+@derive(Copy, Eq, Show)
+pub enum Spec {
+    Closed(u64, u64),
+    Open(u64),
+    Suffix(u64),
+}
+
+/// Half-open range for slicing, with end excluded.
+@derive(Copy, Eq, Show)
+pub struct Span {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Return zero for an empty or reversed span built by hand.
+pub fn Span.len(span: Span) -> u64 {
+    if span.start < span.end { span.end - span.start } else { 0u64 }
+}
+
+/// Format a single part's Content-Range, including both endpoints.
+pub fn Span.content_range(span: Span, size: u64) -> str fails { Error } {
+    if span.start >= span.end || span.end > size { fail .InvalidRange }
+    ContentRange.Bytes(span.start, span.end - 1, .Some(size)).format()?
+}
+
+/// Supply a single If-Range value and the current representation's ETag.
+/// The range count limit applies before selection, sorting or merging.
+pub struct Options {
+    pub if_range: Option<str> = .None,
+    pub etag: Option<str> = .None,
+    pub max_ranges: u64 = 16,
+}
+
+/// A plan for a GET. Only 206 has ranges. A 200 sends the full representation.
+/// A 416 contains no selected bytes and reports the complete length.
+@derive(Eq, Show)
+pub struct Selection {
+    pub status: u16,
+    pub size: u64,
+    pub ranges: Vec<Span> = [],
+}
+
+/// Get the top-level Content-Range. For multipart 206, use each span's
+/// content_range(size) on its part and omit this field at the top level.
+pub fn Selection.content_range(selection: Selection) -> Option<str> fails { Error } {
+    let size = selection.size
+    if selection.status == 206 && !selection.ranges.is_empty() {
+        if selection.ranges.len() == 1 { return .Some(selection.ranges[0].content_range(size)?) }
+        let previous = 0u64
+        for span in selection.ranges {
+            if span.start >= span.end || span.end > size { fail .InvalidRange }
+            if previous > 0 && span.start <= previous { fail .InvalidRange }
+            previous = span.end
+        }
+        return .None
+    }
+    if !selection.ranges.is_empty() { fail .InvalidResponse }
+    if selection.status == 200 { return .None }
+    if selection.status == 416 { return .Some("bytes */$size") }
+    fail .InvalidResponse
+}
+
+// All permitted inputs are bounded by check_field. Normalize leading zeros
+// so even very large endpoint pairs can be compared without overflowing.
+priv fn digits(value: str) -> str fails { Error } {
+    let raw: [u8] = value
+    if raw.len() == 0 { fail .InvalidRange }
+    for b in raw {
+        if !std.text.is_ascii_digit(b) { fail .InvalidRange }
+    }
+    let at = 0u64
+    while at + 1 < raw.len() && raw[at] == '0' { at += 1 }
+    value[at..].clone()
+}
+
+priv fn number(value: str, clamp: bool) -> u64 fails { Error } {
+    try { std.text.parse_u64(value)? } catch {
+        _ => {
+            if clamp { return std.u64.MAX }
+            fail .Overflow
+        },
+    }
+}
+
+priv fn parse_spec(value: str, clamp: bool) -> Spec fails { Error } {
+    let parts = try { std.text.split_once(value, "-")? } catch { _ => fail .InvalidRange }
+    if parts.before.is_empty() {
+        return .Suffix(number(digits(parts.after)?, clamp)?)
+    }
+    let left = digits(parts.before)?
+    if parts.after.is_empty() { return .Open(number(left, clamp)?) }
+    let right = digits(parts.after)?
+    if left.len() > right.len() || (left.len() == right.len() && std.bytes.cmp(left, right) is .Greater) {
+        fail .InvalidRange
+    }
+    .Closed(number(left, clamp)?, number(right, clamp)?)
+}
+
+priv fn check_limit(limit: u64) fails { Error } {
+    if limit == 0 || limit > MAX_RANGES { fail .InvalidLimit }
+}
+
+priv fn parse_specs(value: str, limit: u64, clamp: bool) -> Vec<Spec> fails { Error } {
+    check_limit(limit)?
+    check_field(value)?
+    let field = std.text.trim_view(value)
+    let parts = try { std.text.split_once(field, "=")? } catch { _ => fail .InvalidRange }
+    if !parts.before.eq_ignore_ascii_case("bytes") { fail .UnsupportedUnit }
+    if parts.after.starts_with(" ") || parts.after.starts_with("\t") { fail .InvalidRange }
+    let specs: Vec<Spec> = []
+    let at = 0u64
+    while at <= parts.after.len() {
+        if specs.len() == limit { fail .TooManyRanges }
+        let raw = try { std.text.next_field(parts.after, ",", mut at)? } catch { _ => fail .InvalidRange }
+        let member = std.text.trim_view(raw)
+        specs.push(parse_spec(member, clamp)?)
+    }
+    specs
+}
+
+/// Parse one bytes= field without a known resource size. Strictly require
+/// nonempty members and u64 endpoints. Preserve input order and duplicates.
+pub fn parse_range(value: str, max_ranges: u64 = 16) -> Vec<Spec> fails { Error } {
+    parse_specs(value, max_ranges, false)?
+}
+
+/// Format a list of byte specifications in order, preserving duplicates.
+pub fn format_range(specs: [Spec], max_ranges: u64 = 16) -> str fails { Error } {
+    check_limit(max_ranges)?
+    if specs.len() > max_ranges { fail .TooManyRanges }
+    if specs.len() == 0 { fail .InvalidRange }
+    let out: str = "bytes="
+    for spec in specs {
+        if out.len() > 6 { out.push(", ") }
+        match spec {
+            .Closed(first, last) => {
+                if first > last { fail .InvalidRange }
+                out.push("$first-$last")
+            },
+            .Open(first) => out.push("$first-"),
+            .Suffix(count) => out.push("-$count"),
+        }
+    }
+    out
+}
+
+/// Resolve one spec against size. None means it selects no bytes.
+pub fn Spec.resolve(spec: Spec, size: u64) -> Option<Span> fails { Error } {
+    match spec {
+        .Closed(first, last) => {
+            if first > last { fail .InvalidRange }
+            if first >= size { return .None }
+            let end = if last >= size { size } else { last + 1 }
+            .Some(Span { start: first, end })
+        },
+        .Open(first) => {
+            if first >= size { return .None }
+            .Some(Span { start: first, end: size })
+        },
+        .Suffix(count) => {
+            if count == 0 || size == 0 { return .None }
+            let start = if count >= size { 0u64 } else { size - count }
+            .Some(Span { start, end: size })
+        },
+    }
+}
+
+priv fn normalize(specs: [Spec], size: u64) -> Vec<Span> fails { Error } {
+    let spans: Vec<Span> = []
+    for spec in specs {
+        if spec.resolve(size)? is .Some(span) { spans.push(span) }
+    }
+    spans.sort_by_key { span => span.start }
+    let result: Vec<Span> = []
+    for span in spans {
+        if !result.is_empty() {
+            let last = result.len() - 1
+            if span.start <= result[last].end {
+                if span.end > result[last].end { result[last].end = span.end }
+                continue
+            }
+        }
+        result.push(span)
+    }
+    result
+}
+
+/// Select a response for an existing representation after other preconditions.
+/// Pass "" for an absent Range. Malformed syntax, unknown units or an unmet
+/// If-Range condition select 200. Limits and control characters are errors.
+pub fn select(value: str, size: u64, options: Options = Options {}) -> Selection fails { Error } {
+    // Enforce the same byte and control limits on every supplied field,
+    // including when an unusable Range would otherwise return 200 early.
+    if options.if_range is .Some(condition) { check_field(condition)? }
+    if options.etag is .Some(tag) { check_field(tag)? }
+    let full = Selection { status: 200, size }
+    let specs = try { parse_specs(value, options.max_ranges, true)? } catch {
+        Error.UnsupportedUnit | Error.InvalidRange => return full,
+        _ => ?,
+    }
+    if options.if_range is .Some(condition) {
+        let .Some(tag) = options.etag else { return full }
+        if !if_range_matches(condition, tag) { return full }
+    }
+    let ranges = normalize(specs, size)?
+    let status = if ranges.is_empty() { 416u16 } else { 206u16 }
+    Selection { status, size, ranges }
+}
