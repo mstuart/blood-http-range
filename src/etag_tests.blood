@@ -53,3 +53,18 @@ test "If-Range uses only matching strong tags and takes precedence over 416" {
     assert select("bytes=2-", 8, if_range: .Some(current.clone()))?.status == 200
     assert (try select("bytes=2-", 8, if_range: .Some("bad\n"))) is .Err(.InvalidControl)
 }
+
+test "format round trips opaque tags and enforces the complete field budget" {
+    for field in ["\"\"", "W/\"a,b\\é\""] {
+        assert parse_etag(field)?.format()? == field
+    }
+    for invalid in ["a b", "a\"b", "a\nb"] {
+        let tag = EntityTag { opaque: invalid.clone() }
+        assert (try tag.format()) is .Err(_)
+    }
+    let tag = EntityTag { opaque: "" }
+    for _ in 0..(MAX_FIELD_BYTES - 2) { tag.opaque.push("a") }
+    assert tag.format()?.len() == MAX_FIELD_BYTES
+    tag.weak = true
+    assert (try tag.format()) is .Err(.FieldTooLong)
+}

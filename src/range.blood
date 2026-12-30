@@ -74,24 +74,42 @@ pub struct Selection {
     pub ranges: Vec<Span> = [],
 }
 
+/// Convert a nonempty half-open span to inclusive request endpoints.
+pub fn Span.spec(span: Span) -> Spec fails { Error } {
+    if span.start >= span.end { fail .InvalidRange }
+    .Closed(span.start, span.end - 1)
+}
+
+/// Count selected representation bytes, excluding multipart framing and error bodies.
+/// Validate manually constructed plans before adding lengths.
+pub fn Selection.selected_bytes(selection: Selection) -> u64 fails { Error } {
+    if selection.status == 206 && !selection.ranges.is_empty() {
+        if selection.ranges.len() > MAX_RANGES { fail .TooManyRanges }
+        let previous = 0u64
+        let total = 0u64
+        for span in selection.ranges {
+            if span.start >= span.end || span.end > selection.size { fail .InvalidRange }
+            if previous > 0 && span.start <= previous { fail .InvalidRange }
+            // Disjoint spans bounded by size cannot overflow in aggregate.
+            total += span.len()
+            previous = span.end
+        }
+        return total
+    }
+    if !selection.ranges.is_empty() { fail .InvalidResponse }
+    if selection.status == 200 { return selection.size }
+    if selection.status == 416 { return 0 }
+    fail .InvalidResponse
+}
+
 /// Get the top-level Content-Range. For multipart 206, use each span's
 /// content_range(size) on its part and omit this field at the top level.
 pub fn Selection.content_range(selection: Selection) -> Option<str> fails { Error } {
+    let _ = selection.selected_bytes()?
     let size = selection.size
-    if selection.status == 206 && !selection.ranges.is_empty() {
-        if selection.ranges.len() == 1 { return .Some(selection.ranges[0].content_range(size)?) }
-        let previous = 0u64
-        for span in selection.ranges {
-            if span.start >= span.end || span.end > size { fail .InvalidRange }
-            if previous > 0 && span.start <= previous { fail .InvalidRange }
-            previous = span.end
-        }
-        return .None
-    }
-    if !selection.ranges.is_empty() { fail .InvalidResponse }
-    if selection.status == 200 { return .None }
     if selection.status == 416 { return .Some("bytes */$size") }
-    fail .InvalidResponse
+    if selection.ranges.len() == 1 { return .Some(selection.ranges[0].content_range(size)?) }
+    .None
 }
 
 // All permitted inputs are bounded by check_field. Normalize leading zeros

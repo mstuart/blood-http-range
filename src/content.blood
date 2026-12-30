@@ -48,3 +48,15 @@ pub fn ContentRange.format(range: ContentRange) -> str fails { Error } {
         },
     }
 }
+
+/// Convert satisfied endpoints to a half-open span. An unsatisfied response has no span.
+pub fn ContentRange.span(range: ContentRange) -> Option<Span> fails { Error } {
+    match range {
+        .Unsatisfied(_) => .None,
+        .Bytes(first, last, length) => {
+            check_bounds(first, last, length)?
+            if last == std.u64.MAX { fail .Overflow }
+            .Some(Span { start: first, end: last + 1 })
+        },
+    }
+}
